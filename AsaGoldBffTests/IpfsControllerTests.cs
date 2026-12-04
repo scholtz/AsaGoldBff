@@ -1,92 +1,288 @@
 using AsaGoldBff.Controllers;
 using AsaGoldBff.Model.Cache;
 using AsaGoldBff.Model.Config;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Moq;
 using NUnit.Framework;
+using System.Collections.Concurrent;
+using System.Net;
+using System.Text;
 
 namespace AsaGoldBffTests
 {
+    /// <summary>
+    /// No test here touches the network: all outbound requests go to <see cref="FakeHandler"/>.
+    /// </summary>
     [TestFixture]
+    [NonParallelizable] // the disk cache is relative to the current directory
     public class IpfsControllerTests
     {
-        private IpfsController _controller;
-        private MemoryCache _cache;
-        private Mock<ILogger<IpfsController>> _loggerMock;
-        private IpfsOptions _ipfsOptions;
+        private const string GitHub = "https://mirror.test/ipfs-branch";
+        private static readonly byte[] Png = new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3 };
+        private static readonly byte[] Json = Encoding.UTF8.GetBytes("{\"name\":\"Gold coin\"}");
+
+        private MemoryCache _cache = null!;
+        private IpfsOptions _ipfsOptions = null!;
+        private FakeHandler _handler = null!;
+        private string _dir = null!;
+        private string _previousDir = null!;
+
+        private class FakeHandler : HttpMessageHandler
+        {
+            public ConcurrentQueue<HttpRequestMessage> Requests { get; } = new();
+            public Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> Responder { get; set; } =
+                (_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            {
+                Requests.Enqueue(request);
+                return Responder(request, cancellationToken);
+            }
+        }
+        private class FakeFactory : IHttpClientFactory
+        {
+            private readonly HttpMessageHandler handler;
+            public FakeFactory(HttpMessageHandler handler) { this.handler = handler; }
+            public HttpClient CreateClient(string name) => new HttpClient(handler, false) { Timeout = Timeout.InfiniteTimeSpan };
+        }
+
+        private static HttpResponseMessage Ok(byte[] body, string contentType)
+        {
+            var content = new ByteArrayContent(body);
+            content.Headers.TryAddWithoutValidation("Content-Type", contentType);
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = content };
+        }
+
+        private static string NewHash() => "Qm" + Guid.NewGuid().ToString("N");
 
         [SetUp]
         public void Setup()
         {
+            _previousDir = Directory.GetCurrentDirectory();
+            _dir = Path.Combine(Path.GetTempPath(), "ipfs-test-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(_dir);
+            Directory.SetCurrentDirectory(_dir);
+
             _cache = new MemoryCache(new MemoryCacheOptions());
-            _loggerMock = new Mock<ILogger<IpfsController>>();
+            _handler = new FakeHandler();
             _ipfsOptions = new IpfsOptions
             {
-                IpfsUrl = "https://ipfs.biatec.io",
-                ApiUrl = "https://ipfs-api.biatec.io",
+                IpfsUrl = "https://private.test",
+                ApiUrl = "https://private-api.test",
                 User = "ipfsuser",
-                Password = ""
+                Password = "",
+                GitHubUrl = GitHub,
+                Gateways = new[] { "gateway1.test", "gateway2.test" },
+                TimeoutSeconds = 5
             };
-            var optionsMock = new Mock<IOptions<IpfsOptions>>();
-            optionsMock.Setup(o => o.Value).Returns(_ipfsOptions);
-
-            _controller = new IpfsController(_cache, _loggerMock.Object, optionsMock.Object);
         }
 
         [TearDown]
         public void TearDown()
         {
             _cache.Dispose();
+            _handler.Dispose();
+            Directory.SetCurrentDirectory(_previousDir);
+            try { Directory.Delete(_dir, true); } catch (IOException) { }
+        }
+
+        private IpfsController CreateController(bool withHttpContext = false)
+        {
+            var controller = new IpfsController(_cache, Mock.Of<ILogger<IpfsController>>(), Options.Create(_ipfsOptions), new FakeFactory(_handler));
+            if (withHttpContext)
+            {
+                controller.ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() };
+            }
+            return controller;
         }
 
         [Test]
         public async Task Get_ShouldReturnFileFromCache_WhenAvailable()
         {
-            // Arrange
-            var hash = "testHash";
-            var cachedData = new Ipfs { ContentType = "application/json", Data = new byte[] { 1, 2, 3 } };
-            _cache.Set(hash, cachedData);
+            var hash = NewHash();
+            _cache.Set(hash, new Ipfs { ContentType = "application/json", Data = new byte[] { 1, 2, 3 } });
 
-            // Act
-            var result = await _controller.Get(hash);
+            var result = await CreateController().Get(hash);
 
-            // Assert
             Assert.That(result, Is.InstanceOf<FileStreamResult>());
-            var fileResult = result as FileStreamResult;
-            Assert.That(fileResult!.ContentType, Is.EqualTo("application/json"));
+            Assert.That(((FileStreamResult)result).ContentType, Is.EqualTo("application/json"));
+            Assert.That(_handler.Requests, Is.Empty);
         }
 
         [Test]
         public async Task Get_ShouldReturnFileFromDisk_AndPopulateCache()
         {
-            var hash = "diskHash" + Guid.NewGuid().ToString("N");
-            var dir = Path.Combine(Path.GetTempPath(), "ipfs-test-" + Guid.NewGuid().ToString("N"));
-            Directory.CreateDirectory(dir);
-            var previous = Directory.GetCurrentDirectory();
-            try
-            {
-                Directory.SetCurrentDirectory(dir);
-                Directory.CreateDirectory("ipfs");
-                File.WriteAllBytes($"ipfs/{hash}.data", new byte[] { 4, 5, 6 });
-                File.WriteAllText($"ipfs/{hash}.content-type", "image/png");
+            var hash = NewHash();
+            Directory.CreateDirectory("ipfs");
+            File.WriteAllBytes($"ipfs/{hash}.data", Png);
+            File.WriteAllText($"ipfs/{hash}.content-type", "image/png");
 
-                var result = await _controller.Get(hash);
+            var result = await CreateController().Get(hash);
 
-                Assert.That(result, Is.InstanceOf<FileStreamResult>());
-                Assert.That(result.ContentType, Is.EqualTo("image/png"));
-                Assert.That(_cache.TryGetValue(hash, out Ipfs? cached), Is.True);
-                Assert.That(cached!.Data, Is.EqualTo(new byte[] { 4, 5, 6 }));
-            }
-            finally
-            {
-                Directory.SetCurrentDirectory(previous);
-                Directory.Delete(dir, true);
-            }
+            Assert.That(result, Is.InstanceOf<FileStreamResult>());
+            Assert.That(((FileStreamResult)result).ContentType, Is.EqualTo("image/png"));
+            Assert.That(_cache.TryGetValue(hash, out Ipfs? cached), Is.True);
+            Assert.That(cached!.Data, Is.EqualTo(Png));
+            Assert.That(_handler.Requests, Is.Empty);
         }
 
-        // Additional tests can be added for other scenarios
+        [Test]
+        public async Task Get_ShouldRepairDiskEntryWithoutContentType()
+        {
+            // older versions wrote an empty content type when the gateway did not send one
+            var hash = NewHash();
+            Directory.CreateDirectory("ipfs");
+            File.WriteAllBytes($"ipfs/{hash}.data", Png);
+            File.WriteAllText($"ipfs/{hash}.content-type", "");
+
+            var result = await CreateController().Get(hash);
+
+            Assert.That(((FileStreamResult)result).ContentType, Is.EqualTo("image/png"));
+        }
+
+        [Test]
+        public async Task Get_ShouldLoadFromGitMirror_DetectContentType_AndCache()
+        {
+            var hash = NewHash();
+            _handler.Responder = (request, _) => Task.FromResult(
+                request.RequestUri!.ToString() == $"{GitHub}/{hash}" ? Ok(Png, "text/plain; charset=utf-8") : new HttpResponseMessage(HttpStatusCode.NotFound));
+
+            var result = await CreateController().Get(hash);
+
+            Assert.That(result, Is.InstanceOf<FileStreamResult>());
+            Assert.That(((FileStreamResult)result).ContentType, Is.EqualTo("image/png"));
+            Assert.That(_cache.TryGetValue(hash, out Ipfs? cached), Is.True);
+            Assert.That(cached!.Data, Is.EqualTo(Png));
+            Assert.That(File.ReadAllBytes($"ipfs/{hash}.data"), Is.EqualTo(Png));
+            Assert.That(File.ReadAllText($"ipfs/{hash}.content-type"), Is.EqualTo("image/png"));
+        }
+
+        [Test]
+        public async Task Get_ShouldReturnFastestSuccessfulSource()
+        {
+            var hash = NewHash();
+            var slowCancelled = new TaskCompletionSource<bool>();
+            _handler.Responder = async (request, ct) =>
+            {
+                var host = request.RequestUri!.Host;
+                if (host == "gateway2.test") return Ok(Json, "application/json");
+                if (host == "gateway1.test") return new HttpResponseMessage(HttpStatusCode.NotFound); // a fast failure must not win
+                try
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(30), ct);
+                }
+                catch (OperationCanceledException)
+                {
+                    slowCancelled.TrySetResult(true);
+                    throw;
+                }
+                return Ok(Png, "image/png");
+            };
+
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            var result = await CreateController().Get(hash);
+
+            Assert.That(((FileStreamResult)result).ContentType, Is.EqualTo("application/json"));
+            Assert.That(watch.Elapsed, Is.LessThan(TimeSpan.FromSeconds(4)));
+            // the slower source is not left running
+            Assert.That(await Task.WhenAny(slowCancelled.Task, Task.Delay(2000)), Is.SameAs(slowCancelled.Task));
+        }
+
+        [Test]
+        public async Task Get_ShouldQueryPrivateNodeOnlyWithCredentials()
+        {
+            var hash = NewHash();
+            await CreateController().Get(hash);
+            Assert.That(_handler.Requests.Select(r => r.RequestUri!.Host), Is.EquivalentTo(new[] { "mirror.test", "gateway1.test", "gateway2.test" }));
+
+            _ipfsOptions.Password = "secret";
+            _handler.Requests.Clear();
+            _handler.Responder = (request, _) => Task.FromResult(
+                request.RequestUri!.Host == "private.test" ? Ok(Json, "application/json") : new HttpResponseMessage(HttpStatusCode.NotFound));
+
+            var result = await CreateController().Get(hash);
+
+            Assert.That(result, Is.InstanceOf<FileStreamResult>());
+            var privateRequest = _handler.Requests.Single(r => r.RequestUri!.Host == "private.test");
+            Assert.That(privateRequest.Headers.Authorization!.Scheme, Is.EqualTo("Basic"));
+            // content which came from the private node is not pinned back to it
+            await Task.Delay(100);
+            Assert.That(_handler.Requests.Any(r => r.RequestUri!.Host == "private-api.test"), Is.False);
+        }
+
+        [Test]
+        public async Task Get_ShouldReturn404WithoutCaching_WhenNoSourceHasTheFile()
+        {
+            var hash = NewHash();
+
+            var result = await CreateController(true).Get(hash);
+
+            Assert.That(result, Is.InstanceOf<ObjectResult>());
+            Assert.That(((ObjectResult)result).StatusCode, Is.EqualTo(404));
+            Assert.That(_cache.TryGetValue(hash, out _), Is.False);
+            Assert.That(File.Exists($"ipfs/{hash}.data"), Is.False);
+        }
+
+        [Test]
+        public async Task Get_ShouldIgnoreHtmlErrorPages()
+        {
+            var hash = NewHash();
+            _handler.Responder = (_, _) => Task.FromResult(Ok(Encoding.UTF8.GetBytes("<!DOCTYPE html><html><body>504</body></html>"), "text/html"));
+
+            var result = await CreateController().Get(hash);
+
+            Assert.That(((ObjectResult)result).StatusCode, Is.EqualTo(404));
+            Assert.That(_cache.TryGetValue(hash, out _), Is.False);
+        }
+
+        [TestCase("..%2F..%2Fappsettings")]
+        [TestCase("../appsettings")]
+        [TestCase("Qm.abc")]
+        [TestCase("Qm abc")]
+        [TestCase("")]
+        public async Task Get_ShouldRejectInvalidHash(string hash)
+        {
+            var result = await CreateController(true).Get(hash);
+
+            Assert.That(((ObjectResult)result).StatusCode, Is.EqualTo(400));
+            Assert.That(_handler.Requests, Is.Empty);
+            Assert.That(Directory.Exists("ipfs"), Is.False);
+        }
+
+        [Test]
+        public async Task Get_ShouldAllowAnyOrigin_AndNotCacheErrors()
+        {
+            var hash = NewHash();
+            _cache.Set(hash, new Ipfs { ContentType = "application/json", Data = Json });
+
+            var controller = CreateController(true);
+            await controller.Get(hash);
+            Assert.That(controller.Response.Headers["Access-Control-Allow-Origin"].ToString(), Is.EqualTo("*"));
+
+            controller = CreateController(true);
+            await controller.Get(NewHash());
+            Assert.That(controller.Response.Headers["Access-Control-Allow-Origin"].ToString(), Is.EqualTo("*"));
+            Assert.That(controller.Response.Headers["Cache-Control"].ToString(), Is.EqualTo("no-store"));
+        }
+
+        [Test]
+        public void ResolveContentType_ShouldDetectKnownFormats()
+        {
+            Assert.Multiple(() =>
+            {
+                Assert.That(IpfsController.ResolveContentType(Png, "text/plain"), Is.EqualTo("image/png"));
+                Assert.That(IpfsController.ResolveContentType(new byte[] { 0xFF, 0xD8, 0xFF, 0xE0 }, null), Is.EqualTo("image/jpeg"));
+                Assert.That(IpfsController.ResolveContentType(Json, "text/plain; charset=utf-8"), Is.EqualTo("application/json"));
+                Assert.That(IpfsController.ResolveContentType(Encoding.UTF8.GetBytes("hello"), "text/plain; charset=utf-8"), Is.EqualTo("text/plain"));
+                Assert.That(IpfsController.ResolveContentType(new byte[] { 1, 2, 3 }, null), Is.EqualTo("application/octet-stream"));
+                Assert.That(IpfsController.ResolveContentType(new byte[] { 1, 2, 3 }, ""), Is.EqualTo("application/octet-stream"));
+                Assert.That(IpfsController.ResolveContentType(Array.Empty<byte>(), "image/png"), Is.Null);
+                Assert.That(IpfsController.ResolveContentType(Encoding.UTF8.GetBytes("<html></html>"), "text/plain"), Is.Null);
+                Assert.That(IpfsController.ResolveContentType(Encoding.UTF8.GetBytes("oops"), "text/html; charset=utf-8"), Is.Null);
+            });
+        }
     }
 }

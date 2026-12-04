@@ -84,6 +84,7 @@ namespace AsaGoldBff
             builder.Services.AddSingleton<EmailValidationUseCase>();
             builder.Services.AddSingleton<AccountUseCase>();
             builder.Services.AddMemoryCache();
+            builder.Services.AddHttpClient(Controllers.IpfsController.HttpClientName, client => client.Timeout = Timeout.InfiniteTimeSpan); // the controller applies its own deadline
             builder.Services.AddResponseCaching();
 
             var corsConfig = builder.Configuration.GetSection("Cors").AsEnumerable().Select(k => k.Value).Where(k => !string.IsNullOrEmpty(k)).ToArray();
@@ -178,6 +179,8 @@ namespace AsaGoldBff
             app.UseSwagger();
             app.UseSwaggerUI();
             app.UseStatusCodePages();
+            // CORS must run before the response cache, otherwise cached responses are replayed without the CORS headers
+            app.UseCors();
             app.UseResponseCaching();
 
             app.UseExceptionHandler(exceptionHandlerApp
@@ -187,7 +190,6 @@ namespace AsaGoldBff
                     var exception = context.Features.Get<IExceptionHandlerPathFeature>().Error;
                     await Results.Problem(exception.Message, null, 400, exception.Message).ExecuteAsync(context);
                 }));
-            app.UseCors();
             app.UseAuthentication();
             app.UseAuthorization();
             app.MapControllers();
