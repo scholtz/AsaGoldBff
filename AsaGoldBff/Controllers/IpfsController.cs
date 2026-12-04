@@ -17,7 +17,9 @@ namespace AsaGoldBff.Controllers
         public const string HttpClientName = "ipfs";
         private const string PrivateSource = "private IPFS";
         private const int MaxFileBytes = 64 * 1024 * 1024;
+        private const string MirrorSource = "git mirror";
         private static readonly Regex HashRegex = new Regex("^[A-Za-z0-9]{1,128}$", RegexOptions.Compiled);
+        private static readonly Regex MirrorExtensionRegex = new Regex("^[a-z0-9]{1,10}$", RegexOptions.Compiled);
         private static readonly HttpClient DefaultHttpClient = new HttpClient() { Timeout = Timeout.InfiniteTimeSpan };
         // one download per hash, shared by all concurrent requests for it
         private static readonly ConcurrentDictionary<string, Lazy<Task<Model.Cache.Ipfs?>>> InFlight = new();
@@ -149,7 +151,7 @@ namespace AsaGoldBff.Controllers
 
             if (!string.IsNullOrEmpty(ipfsOptions.GitHubUrl))
             {
-                tasks.Add(FetchAsync("git mirror", $"{ipfsOptions.GitHubUrl.TrimEnd('/')}/{hash}", null, cts.Token));
+                tasks.Add(FetchFromMirrorAsync(hash, cts.Token));
             }
             var hasCredentials = !string.IsNullOrEmpty(ipfsOptions.User) && !string.IsNullOrEmpty(ipfsOptions.Password);
             AuthenticationHeaderValue? auth = hasCredentials
@@ -195,6 +197,58 @@ namespace AsaGoldBff.Controllers
                 _ = PinAsync(hash, file, auth);
             }
             return file;
+        }
+
+        /// <summary>
+        /// The git mirror stores each file with the extension of its type, so it is loaded in two steps:
+        /// the descriptor {hash}.meta.json (file name, content type, sha256) and then the file it names.
+        /// </summary>
+        private async Task<(Model.Cache.Ipfs? File, string Source)> FetchFromMirrorAsync(string hash, CancellationToken cancellationToken)
+        {
+            var baseUrl = ipfsOptions.GitHubUrl.TrimEnd('/');
+            var meta = await FetchAsync(MirrorSource, $"{baseUrl}/{hash}.meta.json", null, cancellationToken);
+            if (meta.File == null) return (null, MirrorSource);
+
+            string? fileName, contentType, sha256;
+            try
+            {
+                using var doc = System.Text.Json.JsonDocument.Parse(meta.File.Data);
+                fileName = GetString(doc.RootElement, "file");
+                contentType = GetString(doc.RootElement, "contentType");
+                sha256 = GetString(doc.RootElement, "sha256");
+            }
+            catch (Exception ex) when (ex is System.Text.Json.JsonException || ex is InvalidOperationException)
+            {
+                logger.LogWarning($"{MirrorSource}: descriptor of {hash} is not valid");
+                return (null, MirrorSource);
+            }
+            // the data file is {hash}.{ext}; nothing else from the descriptor may reach the url
+            if (fileName == null || !fileName.StartsWith(hash + ".", StringComparison.Ordinal) || !MirrorExtensionRegex.IsMatch(fileName.Substring(hash.Length + 1)))
+            {
+                logger.LogWarning($"{MirrorSource}: descriptor of {hash} names an invalid file");
+                return (null, MirrorSource);
+            }
+
+            var data = await FetchAsync(MirrorSource, $"{baseUrl}/{fileName}", null, cancellationToken);
+            if (data.File == null) return (null, MirrorSource);
+            if (!string.IsNullOrEmpty(sha256) && Convert.ToBase64String(System.Security.Cryptography.SHA256.HashData(data.File.Data)) != sha256)
+            {
+                logger.LogWarning($"{MirrorSource}: content of {fileName} does not match its descriptor");
+                return (null, MirrorSource);
+            }
+            var mediaType = contentType?.Split(';')[0].Trim().ToLowerInvariant();
+            if (!string.IsNullOrEmpty(mediaType) && mediaType != "text/html" && mediaType != "application/xhtml+xml" && MediaTypeHeaderValue.TryParse(mediaType, out _))
+            {
+                data.File.ContentType = mediaType;
+            }
+            return data;
+        }
+
+        private static string? GetString(System.Text.Json.JsonElement element, string name)
+        {
+            return element.ValueKind == System.Text.Json.JsonValueKind.Object && element.TryGetProperty(name, out var value) && value.ValueKind == System.Text.Json.JsonValueKind.String
+                ? value.GetString()
+                : null;
         }
 
         private HttpClient GetHttpClient() => httpClientFactory?.CreateClient(HttpClientName) ?? DefaultHttpClient;

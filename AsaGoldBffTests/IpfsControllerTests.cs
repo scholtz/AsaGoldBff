@@ -56,6 +56,24 @@ namespace AsaGoldBffTests
             return new HttpResponseMessage(HttpStatusCode.OK) { Content = content };
         }
 
+        private static string Meta(string file, string contentType, byte[] content, string? sha256 = null)
+        {
+            sha256 ??= Convert.ToBase64String(System.Security.Cryptography.SHA256.HashData(content));
+            return System.Text.Json.JsonSerializer.Serialize(new { file, contentType, size = content.Length, sha256 });
+        }
+
+        /// <summary>The git mirror answers with the descriptor and the file it names, everything else is not found</summary>
+        private void MirrorHas(string hash, string meta, string file, byte[] content)
+        {
+            _handler.Responder = (request, _) =>
+            {
+                var url = request.RequestUri!.ToString();
+                if (url == $"{GitHub}/{hash}.meta.json") return Task.FromResult(Ok(Encoding.UTF8.GetBytes(meta), "text/plain; charset=utf-8"));
+                if (url == $"{GitHub}/{file}") return Task.FromResult(Ok(content, "text/plain; charset=utf-8"));
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+            };
+        }
+
         private static string NewHash() => "Qm" + Guid.NewGuid().ToString("N");
 
         [SetUp]
@@ -147,10 +165,13 @@ namespace AsaGoldBffTests
         public async Task Get_ShouldLoadFromGitMirror_DetectContentType_AndCache()
         {
             var hash = NewHash();
-            _handler.Responder = (request, _) => Task.FromResult(
-                request.RequestUri!.ToString() == $"{GitHub}/{hash}" ? Ok(Png, "text/plain; charset=utf-8") : new HttpResponseMessage(HttpStatusCode.NotFound));
+            MirrorHas(hash, Meta($"{hash}.png", "image/png", Png), $"{hash}.png", Png);
 
             var result = await CreateController().Get(hash);
+
+            // two steps: the descriptor, then the file it names
+            Assert.That(_handler.Requests.Where(r => r.RequestUri!.Host == "mirror.test").Select(r => r.RequestUri!.ToString()),
+                Is.EqualTo(new[] { $"{GitHub}/{hash}.meta.json", $"{GitHub}/{hash}.png" }));
 
             Assert.That(result, Is.InstanceOf<FileStreamResult>());
             Assert.That(((FileStreamResult)result).ContentType, Is.EqualTo("image/png"));
@@ -158,6 +179,48 @@ namespace AsaGoldBffTests
             Assert.That(cached!.Data, Is.EqualTo(Png));
             Assert.That(File.ReadAllBytes($"ipfs/{hash}.data"), Is.EqualTo(Png));
             Assert.That(File.ReadAllText($"ipfs/{hash}.content-type"), Is.EqualTo("image/png"));
+        }
+
+        [Test]
+        public async Task Get_ShouldUseContentTypeOfMirrorDescriptor()
+        {
+            var hash = NewHash();
+            var text = Encoding.UTF8.GetBytes("# readme");
+            MirrorHas(hash, Meta($"{hash}.md", "text/markdown", text), $"{hash}.md", text);
+
+            var result = await CreateController().Get(hash);
+
+            Assert.That(((FileStreamResult)result).ContentType, Is.EqualTo("text/markdown"));
+        }
+
+        [Test]
+        public async Task Get_ShouldRejectMirrorFileWhichDoesNotMatchItsDescriptor()
+        {
+            var hash = NewHash();
+            MirrorHas(hash, Meta($"{hash}.png", "image/png", Png, Convert.ToBase64String(new byte[32])), $"{hash}.png", Png);
+
+            var result = await CreateController().Get(hash);
+
+            Assert.That(((ObjectResult)result).StatusCode, Is.EqualTo(404));
+            Assert.That(_cache.TryGetValue(hash, out _), Is.False);
+        }
+
+        [TestCase("../../other-repo/main/file.png")]
+        [TestCase("otherhash.png")]
+        [TestCase("{0}.png/../x")]
+        [TestCase("{0}.")]
+        [TestCase("{0}")]
+        public async Task Get_ShouldNotFollowInvalidFileNameOfMirrorDescriptor(string file)
+        {
+            var hash = NewHash();
+            file = file.Replace("{0}", hash);
+            _handler.Responder = (request, _) => Task.FromResult(
+                request.RequestUri!.Host == "mirror.test" ? Ok(Encoding.UTF8.GetBytes(Meta(file, "image/png", Png)), "text/plain") : new HttpResponseMessage(HttpStatusCode.NotFound));
+
+            var result = await CreateController().Get(hash);
+
+            Assert.That(((ObjectResult)result).StatusCode, Is.EqualTo(404));
+            Assert.That(_handler.Requests.Count(r => r.RequestUri!.Host == "mirror.test"), Is.EqualTo(1));
         }
 
         [Test]
