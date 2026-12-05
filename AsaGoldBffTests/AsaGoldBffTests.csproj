@@ -10,7 +10,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Algorand4" Version="4.7.4.2026071920" />
+    <PackageReference Include="Algorand5" Version="5.0.5.2026111217" />
     <PackageReference Include="AlgorandARC76Account" Version="1.1.0" />
     <PackageReference Include="AlgorandAuthentication" Version="2.2.0" />
     <PackageReference Include="Microsoft.AspNetCore.Mvc.Testing" Version="10.0.13" />
