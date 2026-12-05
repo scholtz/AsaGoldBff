@@ -109,6 +109,66 @@ namespace AsaGoldBffTests
             Assert.That((await client.SendAsync(denied)).Headers.Contains("Access-Control-Allow-Origin"), Is.False);
         }
 
+        private static string Arc14Header(Algorand.Algod.Model.Account account, string realm, string genesisHash)
+        {
+            var tx = new Algorand.Algod.Model.Transactions.PaymentTransaction()
+            {
+                Sender = account.Address,
+                Receiver = account.Address,
+                Amount = 0,
+                Fee = 0,
+                FirstValid = 1,
+                LastValid = 1001,
+                GenesisId = "mainnet-v1.0",
+                GenesisHash = new Algorand.Digest(Convert.FromBase64String(genesisHash)),
+                Note = System.Text.Encoding.ASCII.GetBytes(realm)
+            };
+            return "SigTx " + Convert.ToBase64String(Algorand.Utils.Encoder.EncodeToMsgPackOrdered(tx.Sign(account)));
+        }
+
+        private async Task<Microsoft.AspNetCore.Authentication.AuthenticateResult> Authenticate(string header)
+        {
+            using var scope = factory.Services.CreateScope();
+            var context = new Microsoft.AspNetCore.Http.DefaultHttpContext { RequestServices = scope.ServiceProvider };
+            context.Request.Headers["Authorization"] = header;
+            return await Microsoft.AspNetCore.Authentication.AuthenticationHttpContextExtensions.AuthenticateAsync(context);
+        }
+
+        /// <summary>
+        /// Regression: with the Algorand2 package next to AlgorandAuthentication 2.x (built against Algorand4) the handler
+        /// failed with MissingMethodException on every header, so each login ended with 401.
+        /// </summary>
+        [Test]
+        public async Task Arc14Header_ShouldAuthenticateTheSigner()
+        {
+            _ = factory.CreateClient(); // boots the app
+            var options = factory.Services.GetRequiredService<Microsoft.Extensions.Options.IOptionsMonitor<AlgorandAuthentication.AlgorandAuthenticationOptions>>()
+                .Get(AlgorandAuthentication.AlgorandAuthenticationHandler.ID);
+            Assert.That(options.CheckExpiration, Is.False, "the test is offline: it must not need algod");
+            var account = new Algorand.Algod.Model.Account();
+
+            var valid = await Authenticate(Arc14Header(account, options.Realm, options.NetworkGenesisHash));
+            Assert.That(valid.Succeeded, Is.True, valid.Failure?.ToString());
+            Assert.That(valid.Principal!.Identity!.Name, Is.EqualTo(account.Address.EncodeAsString()));
+
+            var wrongRealm = await Authenticate(Arc14Header(account, "Other#ARC14", options.NetworkGenesisHash));
+            Assert.That(wrongRealm.Succeeded, Is.False);
+            Assert.That(wrongRealm.Failure!.Message, Does.Contain("Wrong realm"));
+
+            var wrongNetwork = await Authenticate(Arc14Header(account, options.Realm, "SGO1GKSzyE7IEPItTxCByw9x8FmnrCDexi9/cOUJOiI="));
+            Assert.That(wrongNetwork.Succeeded, Is.False);
+            Assert.That(wrongNetwork.Failure!.Message, Does.Contain("Invalid Network"));
+
+            var forged = Arc14Header(account, options.Realm, options.NetworkGenesisHash);
+            var other = Arc14Header(new Algorand.Algod.Model.Account(), options.Realm, options.NetworkGenesisHash);
+            // signature of another account over the same kind of transaction
+            var bytes = Convert.FromBase64String(forged.Substring(6));
+            var otherBytes = Convert.FromBase64String(other.Substring(6));
+            Array.Copy(otherBytes, 6, bytes, 6, 64);
+            var tampered = await Authenticate("SigTx " + Convert.ToBase64String(bytes));
+            Assert.That(tampered.Succeeded, Is.False);
+        }
+
         [Test]
         public async Task ProtectedEndpoint_ShouldRejectAnonymous()
         {
