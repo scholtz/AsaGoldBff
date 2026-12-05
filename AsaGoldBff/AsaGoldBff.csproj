@@ -15,7 +15,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="Algorand2" Version="2.0.0.2024051911" />
+    <PackageReference Include="Algorand4" Version="4.7.4.2026071920" />
     <PackageReference Include="AlgorandARC76Account" Version="1.1.0" />
     <PackageReference Include="AlgorandAuthentication" Version="2.2.0" />
     <PackageReference Include="Azure.Communication.Email" Version="1.1.0" />
